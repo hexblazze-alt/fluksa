@@ -35,17 +35,19 @@ GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").strip().rstrip("/")
 STATE_FILE = Path(os.environ.get("STATE_FILE", "/tmp/fluksa_state.json"))
 
-TZ_OFFSET_HOURS = float(os.environ.get("TZ_OFFSET_HOURS", "2"))
-
-# Ночной сон и шансы живых задержек
-SLEEP_START_HOUR = int(os.environ.get("SLEEP_START_HOUR", "1"))
+# По умолчанию МСК (+3) и сон с 3:00 до 8:00
+TZ_OFFSET_HOURS = float(os.environ.get("TZ_OFFSET_HOURS", "3"))
+SLEEP_START_HOUR = int(os.environ.get("SLEEP_START_HOUR", "3"))
 SLEEP_END_HOUR = int(os.environ.get("SLEEP_END_HOUR", "8"))
-NIGHT_AWAKE_CHANCE = float(os.environ.get("NIGHT_AWAKE_CHANCE", "0.25"))  # иногда ночью не спит
-INSTANT_REPLY_CHANCE = float(os.environ.get("INSTANT_REPLY_CHANCE", "0.35"))
-SHORT_AWAY_MIN_SEC = int(os.environ.get("SHORT_AWAY_MIN_SEC", "90"))
-SHORT_AWAY_MAX_SEC = int(os.environ.get("SHORT_AWAY_MAX_SEC", "420"))
-LONG_AWAY_MIN_SEC = int(os.environ.get("LONG_AWAY_MIN_SEC", "900"))
-LONG_AWAY_MAX_SEC = int(os.environ.get("LONG_AWAY_MAX_SEC", "2400"))
+NIGHT_AWAKE_CHANCE = float(os.environ.get("NIGHT_AWAKE_CHANCE", "0.25"))
+
+# Ритм: чаще 1–2 минуты, иногда сразу, редкие долгие пропадания
+INSTANT_REPLY_CHANCE = float(os.environ.get("INSTANT_REPLY_CHANCE", "0.25"))
+NORMAL_REPLY_CHANCE = float(os.environ.get("NORMAL_REPLY_CHANCE", "0.65"))
+NORMAL_MIN_SEC = int(os.environ.get("NORMAL_MIN_SEC", "60"))
+NORMAL_MAX_SEC = int(os.environ.get("NORMAL_MAX_SEC", "120"))
+RARE_AWAY_MIN_SEC = int(os.environ.get("RARE_AWAY_MIN_SEC", "600"))
+RARE_AWAY_MAX_SEC = int(os.environ.get("RARE_AWAY_MAX_SEC", "1500"))
 DEBOUNCE_SEC = float(os.environ.get("DEBOUNCE_SEC", "8.0"))
 
 # Рандомная инициатива в течение дня
@@ -64,7 +66,7 @@ BOT_ID = int(BOT_TOKEN.split(":")[0])
 
 HISTORY: dict[str, deque[dict]] = defaultdict(lambda: deque(maxlen=18))
 CHAT_META: dict[str, dict] = {}
-PENDING_REPLIES: dict[str, dict] = {}  # key -> {conn_id, chat_id, texts, due_ts, is_night_sleep}
+PENDING_REPLIES: dict[str, dict] = {}
 CHAT_LOCKS: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 SEEN_UPDATES: deque[int] = deque(maxlen=3000)
 SEEN_UPDATE_SET: set[int] = set()
@@ -93,7 +95,12 @@ def is_sleep_hour(hour: int) -> bool:
 
 def seconds_until_morning(now_dt: datetime) -> float:
     jitter_min = random.randint(0, 45)
-    target = now_dt.replace(hour=SLEEP_END_HOUR, minute=jitter_min, second=random.randint(0, 59), microsecond=0)
+    target = now_dt.replace(
+        hour=SLEEP_END_HOUR,
+        minute=jitter_min,
+        second=random.randint(0, 59),
+        microsecond=0,
+    )
     if target <= now_dt:
         target += timedelta(days=1)
     return max(60.0, (target - now_dt).total_seconds())
@@ -102,18 +109,17 @@ def seconds_until_morning(now_dt: datetime) -> float:
 def compute_reply_delay(now_dt: datetime) -> tuple[float, bool]:
     if is_sleep_hour(now_dt.hour):
         if random.random() < NIGHT_AWAKE_CHANCE:
-            # Ночью не спит: иногда сразу, иногда пару минут
-            if random.random() < 0.5:
-                return random.uniform(1.5, 5.0), False
-            return random.uniform(60.0, 300.0), False
+            if random.random() < 0.4:
+                return random.uniform(1.5, 8.0), False
+            return random.uniform(NORMAL_MIN_SEC, NORMAL_MAX_SEC), False
         return seconds_until_morning(now_dt), True
 
     r = random.random()
     if r < INSTANT_REPLY_CHANCE:
-        return random.uniform(1.5, 6.0), False
-    if r < INSTANT_REPLY_CHANCE + 0.45:
-        return random.uniform(SHORT_AWAY_MIN_SEC, SHORT_AWAY_MAX_SEC), False
-    return random.uniform(LONG_AWAY_MIN_SEC, LONG_AWAY_MAX_SEC), False
+        return random.uniform(1.5, 8.0), False
+    if r < INSTANT_REPLY_CHANCE + NORMAL_REPLY_CHANCE:
+        return random.uniform(NORMAL_MIN_SEC, NORMAL_MAX_SEC), False
+    return random.uniform(RARE_AWAY_MIN_SEC, RARE_AWAY_MAX_SEC), False
 
 
 def save_state() -> None:
@@ -204,7 +210,11 @@ def build_chat_prompt(key: str, waking_up: bool = False) -> str:
     msg_count = meta.get("user_messages", 0)
     score = float(meta.get("interest", 0.0))
     stage = "новый диалог" if msg_count <= 2 else "продолжение диалога"
-    wake_note = " ты только что проснулся после ночи, можешь лениво упомянуть это, если уместно." if waking_up else ""
+    wake_note = (
+        " ты только что проснулся после ночи, можешь лениво упомянуть это, если уместно."
+        if waking_up
+        else ""
+    )
     return (
         f"{BASE_PERSONA}\n\n"
         f"изолированный чат: собеседник — {who}. стадия: {stage}. "
@@ -351,8 +361,8 @@ async def handle_webhook(request: web.Request):
     pending = PENDING_REPLIES.get(key)
     if pending:
         pending["texts"].append(text)
-        # Если человек дописывает, не даём таймеру уехать бесконечно далеко
-        pending["due_ts"] = min(float(pending["due_ts"]), now_ts + DEBOUNCE_SEC) if not is_night_sleep else float(pending["due_ts"])
+        if not is_night_sleep:
+            pending["due_ts"] = min(float(pending["due_ts"]), now_ts + DEBOUNCE_SEC)
     else:
         PENDING_REPLIES[key] = {
             "conn_id": conn_id,
@@ -374,7 +384,6 @@ async def worker_loop(app: web.Application) -> None:
         now_dt = local_now()
         session: aiohttp.ClientSession = app["session"]
 
-        # 1. Отправка отложенных / утренних ответов
         for key, item in list(PENDING_REPLIES.items()):
             if float(item.get("due_ts", 0.0)) > now_ts:
                 continue
@@ -396,7 +405,6 @@ async def worker_loop(app: web.Application) -> None:
                         meta["last_bot_ts"] = time.time()
                 save_state()
 
-        # 2. Рандомная инициатива в течение дня
         if not RANDOM_PING_ENABLED or (now_ts - last_ping_check) < PING_CHECK_INTERVAL_SEC:
             continue
         last_ping_check = now_ts
