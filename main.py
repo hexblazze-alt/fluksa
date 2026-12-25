@@ -209,7 +209,7 @@ def familiarity_label(meta: dict) -> str:
 
 
 def sanitize_reply(text: str) -> str:
-    cleaned = text.replace(">. <", "").replace(">.>", "").replace(">.<", "")
+    cleaned = re.sub(r">\s*\.\s*<", "", text)
     cleaned = re.sub(r"\n{2,}", "\n", cleaned)
     return cleaned.strip()
 
@@ -284,8 +284,6 @@ async def fetch_photo_base64(session: aiohttp.ClientSession, file_id: str) -> tu
     except Exception as exc:
         logger.warning("Failed to download photo %s: %s", file_id, exc)
         return None
-
-
 def build_chat_prompt(key: str, waking_up: bool = False) -> str:
     meta = CHAT_META.get(key, {})
     name = meta.get("name") or "собеседник"
@@ -487,8 +485,6 @@ async def handle_webhook(request: web.Request):
 
     save_state()
     return web.Response(text="ok")
-
-
 async def worker_loop(app: web.Application) -> None:
     last_ping_check = 0.0
     while True:
@@ -548,7 +544,7 @@ async def worker_loop(app: web.Application) -> None:
         for key, meta in list(CHAT_META.items()):
             if key in PENDING_REPLIES:
                 continue
-                        if meta.get("ping_day") != today_str:
+            if meta.get("ping_day") != today_str:
                 meta["ping_day"] = today_str
                 meta["ping_count_today"] = 0
             if int(meta.get("ping_count_today", 0)) >= PING_MAX_PER_DAY:
