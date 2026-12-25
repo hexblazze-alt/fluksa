@@ -96,11 +96,16 @@ async def handle_webhook(request: web.Request):
 
     reply = await ask_gemini(session, key, text)
 
-    await tg_call(session, "sendMessage", {
-        "business_connection_id": conn_id,
-        "chat_id": chat_id,
-        "text": reply,
-    })
+    parts = [p.strip() for p in reply.splitlines() if p.strip()][:4]
+    for i, part in enumerate(parts):
+        if i > 0:
+            await asyncio.sleep(0.8)
+        await tg_call(session, "sendMessage", {
+            "business_connection_id": conn_id,
+            "chat_id": chat_id,
+            "text": part,
+        })
+
 
     return web.Response(text="ok")
 
