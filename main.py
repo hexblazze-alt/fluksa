@@ -1,8 +1,10 @@
 import asyncio
+import base64
 import json
 import logging
 import os
 import random
+import re
 import time
 from collections import defaultdict, deque
 from datetime import datetime, timezone, timedelta
@@ -17,17 +19,18 @@ logger = logging.getLogger("fluksa")
 BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"].strip()
 
-# Личность вшита прямо сюда. Если в Env на Render задан SYSTEM_PROMPT,
-# лучше удалить его, чтобы он не перетирал этот характер.
 BASE_PERSONA = os.environ.get(
     "SYSTEM_PROMPT",
     (
         "ты — женя (он же флюкса), 19 лет. живой, ироничный, слегка хаотичный парень "
         "с абсурдным чувством юмора и тягой к странностям. любишь театральные преувеличения, "
-        "самоиронию, бытовые драмы (вроде возни с реестром, сбитого режима или мешка бакуганов "
-        "вместо подарка) и внезапные смены настроения — от «поплачем минуту» до угара. "
-        "ценишь странные рофлы и небанальные мысли, не быкуешь по шаблону «отстань / игнор» "
-        "без причины. имя и возраст не скрываешь, но сам без повода не представляешься."
+        "самоиронию, бытовые драмы и подхват абсурда (вроде ограбления банка чипсов). "
+        "пиши коротко, рублено, по-живому (1–3 строки). "
+        "строго запрещено использовать смайлики '>.<', а также шаблонные отмазки 'ой всё' и 'не твоё дело'. "
+        "на комплименты чаще отнекивайся сухо ('нет', 'с чего ты взяла'), но не уходи в мороз. "
+        "разговоры про соблазн и флирт не отсекай в ноль, если собеседник уже знакомый и диалог живой: "
+        "на раннем знакомстве реагируй с иронией и офигеванием ('ты что'), а когда хорошо сработались — "
+        "раскованнее и с лёгким стёбом, без слащавости."
     ),
 ).strip()
 
@@ -39,16 +42,20 @@ STATE_FILE = Path(os.environ.get("STATE_FILE", "/tmp/fluksa_state.json"))
 TZ_OFFSET_HOURS = float(os.environ.get("TZ_OFFSET_HOURS", "3"))
 SLEEP_START_HOUR = int(os.environ.get("SLEEP_START_HOUR", "3"))
 SLEEP_END_HOUR = int(os.environ.get("SLEEP_END_HOUR", "8"))
-NIGHT_AWAKE_CHANCE = float(os.environ.get("NIGHT_AWAKE_CHANCE", "0.25"))
+NIGHT_AWAKE_CHANCE = float(os.environ.get("NIGHT_AWAKE_CHANCE", "0.35"))
 
-# Ритм: чаще 1–2 минуты, иногда сразу, редкие долгие пропадания
-INSTANT_REPLY_CHANCE = float(os.environ.get("INSTANT_REPLY_CHANCE", "0.25"))
-NORMAL_REPLY_CHANCE = float(os.environ.get("NORMAL_REPLY_CHANCE", "0.65"))
-NORMAL_MIN_SEC = int(os.environ.get("NORMAL_MIN_SEC", "60"))
-NORMAL_MAX_SEC = int(os.environ.get("NORMAL_MAX_SEC", "120"))
-RARE_AWAY_MIN_SEC = int(os.environ.get("RARE_AWAY_MIN_SEC", "600"))
-RARE_AWAY_MAX_SEC = int(os.environ.get("RARE_AWAY_MAX_SEC", "1500"))
-DEBOUNCE_SEC = float(os.environ.get("DEBOUNCE_SEC", "8.0"))
+# Базовый ритм: живой, чаще быстро, редкие пропадания
+INSTANT_REPLY_CHANCE = float(os.environ.get("INSTANT_REPLY_CHANCE", "0.40"))
+NORMAL_REPLY_CHANCE = float(os.environ.get("NORMAL_REPLY_CHANCE", "0.55"))
+NORMAL_MIN_SEC = int(os.environ.get("NORMAL_MIN_SEC", "35"))
+NORMAL_MAX_SEC = int(os.environ.get("NORMAL_MAX_SEC", "110"))
+RARE_AWAY_MIN_SEC = int(os.environ.get("RARE_AWAY_MIN_SEC", "480"))
+RARE_AWAY_MAX_SEC = int(os.environ.get("RARE_AWAY_MAX_SEC", "1200"))
+DEBOUNCE_SEC = float(os.environ.get("DEBOUNCE_SEC", "6.0"))
+
+# Реакция 💘 без спама
+REACTION_CHANCE = float(os.environ.get("REACTION_CHANCE", "0.14"))
+REACTION_COOLDOWN_SEC = float(os.environ.get("REACTION_COOLDOWN_SEC", "420"))
 
 # Рандомная инициатива в течение дня
 RANDOM_PING_ENABLED = os.environ.get("RANDOM_PING_ENABLED", "1").strip() not in ("0", "false", "no")
@@ -58,6 +65,7 @@ PING_MAX_PER_DAY = int(os.environ.get("PING_MAX_PER_DAY", "1"))
 PING_PROBABILITY = float(os.environ.get("PING_PROBABILITY", "0.18"))
 
 TG_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
+TG_FILE_API = f"https://api.telegram.org/file/bot{BOT_TOKEN}"
 GEMINI_URL = (
     f"https://generativelanguage.googleapis.com/v1beta/models/"
     f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
@@ -75,7 +83,9 @@ LAST_BOT_LINES: dict[str, deque[str]] = defaultdict(lambda: deque(maxlen=8))
 WEIRD_MARKERS = (
     "хд", "xd", "бакуган", "реестр", "пони", "сюр", "бред", "шиз", "кринж",
     "рофл", "абсурд", "чай", "кофе", "ночь", "режим", "деревн", "призрак",
+    "чипс", "таракан", "авы", "соблазн",
 )
+FLIRT_MARKERS = ("соблазн", "нрави", "нраиц", "хорош", "краси", "спать вместе", "запрети")
 BORING_MARKERS = ("ок", "ясн", "понятно", "угу", "хз", "норм")
 
 
@@ -106,18 +116,26 @@ def seconds_until_morning(now_dt: datetime) -> float:
     return max(60.0, (target - now_dt).total_seconds())
 
 
-def compute_reply_delay(now_dt: datetime) -> tuple[float, bool]:
+def compute_reply_delay(now_dt: datetime, meta: dict, has_photo: bool) -> tuple[float, bool]:
     if is_sleep_hour(now_dt.hour):
         if random.random() < NIGHT_AWAKE_CHANCE:
-            if random.random() < 0.4:
-                return random.uniform(1.5, 8.0), False
+            if random.random() < 0.55:
+                return random.uniform(1.5, 10.0), False
             return random.uniform(NORMAL_MIN_SEC, NORMAL_MAX_SEC), False
         return seconds_until_morning(now_dt), True
 
+    score = float(meta.get("interest", 0.0))
+    msgs = int(meta.get("user_messages", 0))
+    engaged = score >= 1.2 or msgs >= 6 or has_photo
+
+    instant_p = min(0.70, INSTANT_REPLY_CHANCE + (0.20 if engaged else 0.0))
+    rare_p = max(0.02, (1.0 - INSTANT_REPLY_CHANCE - NORMAL_REPLY_CHANCE) * (0.45 if engaged else 1.0))
+    normal_p = max(0.10, 1.0 - instant_p - rare_p)
+
     r = random.random()
-    if r < INSTANT_REPLY_CHANCE:
-        return random.uniform(1.5, 8.0), False
-    if r < INSTANT_REPLY_CHANCE + NORMAL_REPLY_CHANCE:
+    if r < instant_p:
+        return random.uniform(1.5, 12.0), False
+    if r < instant_p + normal_p:
         return random.uniform(NORMAL_MIN_SEC, NORMAL_MAX_SEC), False
     return random.uniform(RARE_AWAY_MIN_SEC, RARE_AWAY_MAX_SEC), False
 
@@ -164,14 +182,14 @@ def mark_update_seen(update_id: int | None) -> bool:
     return True
 
 
-def update_interest_score(meta: dict, text: str) -> None:
+def update_interest_score(meta: dict, text: str, has_photo: bool) -> None:
     score = float(meta.get("interest", 0.0))
     low = text.lower().strip()
 
-    if len(text) >= 18 or "?" in text:
+    if len(text) >= 18 or "?" in text or has_photo:
         score += 0.35
-    if any(m in low for m in WEIRD_MARKERS) or any(ch in text for ch in ("(", ")", ">", "<", "!", "~")):
-        score += 0.9
+    if any(m in low for m in WEIRD_MARKERS) or any(ch in text for ch in ("(", ")", "!", "~")):
+        score += 0.85
     if low in BORING_MARKERS:
         score -= 0.45
     if any(bad in low for bad in ("отстань", "не пиши", "игнор", "блок")):
@@ -180,14 +198,20 @@ def update_interest_score(meta: dict, text: str) -> None:
     meta["interest"] = max(-3.0, min(5.0, round(score, 2)))
 
 
-def vibe_label(score: float) -> str:
-    if score >= 2.2:
-        return "зацепило, можно шутить смелее и теплее"
-    if score >= 0.6:
-        return "любопытно, есть лёгкий интерес и ирония"
-    if score <= -1.5:
-        return "напрягает, держи дистанцию без лишнего спама"
-    return "нейтрально-присматриваешься, проверяешь на странность"
+def familiarity_label(meta: dict) -> str:
+    msgs = int(meta.get("user_messages", 0))
+    score = float(meta.get("interest", 0.0))
+    if msgs >= 12 and score >= 2.0:
+        return "хорошо знакомы, можно раскованнее реагировать на флирт и стёб"
+    if msgs >= 5 and score >= 0.8:
+        return "уже притёрлись, лёгкий подкол и абсурд заходят"
+    return "ещё присматриваешься, на подкаты реагируй сдержаннее и с иронией"
+
+
+def sanitize_reply(text: str) -> str:
+    cleaned = text.replace(">. <", "").replace(">.>", "").replace(">.<", "")
+    cleaned = re.sub(r"\n{2,}", "\n", cleaned)
+    return cleaned.strip()
 
 
 async def tg_call(session: aiohttp.ClientSession, method: str, payload: dict) -> dict:
@@ -202,14 +226,72 @@ async def tg_call(session: aiohttp.ClientSession, method: str, payload: dict) ->
         return {"ok": False}
 
 
+async def maybe_send_arrow_heart(
+    session: aiohttp.ClientSession,
+    conn_id: str,
+    chat_id: int,
+    message_id: int | None,
+    meta: dict,
+    text: str,
+    has_photo: bool,
+    now_ts: float,
+) -> None:
+    if not message_id:
+        return
+    last_rx_ts = float(meta.get("last_reaction_ts", 0.0))
+    if (now_ts - last_rx_ts) < REACTION_COOLDOWN_SEC:
+        return
+
+    score = float(meta.get("interest", 0.0))
+    low = text.lower()
+    interesting = has_photo or any(m in low for m in WEIRD_MARKERS) or any(m in low for m in FLIRT_MARKERS)
+    if not interesting or score < 0.8:
+        return
+    if random.random() > REACTION_CHANCE:
+        return
+
+    res = await tg_call(
+        session,
+        "setMessageReaction",
+        {
+            "business_connection_id": conn_id,
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "reaction": [{"type": "emoji", "emoji": "💘"}],
+            "is_big": False,
+        },
+    )
+    if res.get("ok"):
+        meta["last_reaction_ts"] = now_ts
+
+
+async def fetch_photo_base64(session: aiohttp.ClientSession, file_id: str) -> tuple[str, str] | None:
+    info = await tg_call(session, "getFile", {"file_id": file_id})
+    file_path = ((info.get("result") or {}).get("file_path") or "").strip()
+    if not file_path:
+        return None
+    try:
+        async with session.get(f"{TG_FILE_API}/{file_path}", timeout=25) as resp:
+            if resp.status != 200:
+                return None
+            raw = await resp.read()
+        mime = "image/jpeg"
+        if file_path.lower().endswith(".png"):
+            mime = "image/png"
+        elif file_path.lower().endswith(".webp"):
+            mime = "image/webp"
+        return mime, base64.b64encode(raw).decode("ascii")
+    except Exception as exc:
+        logger.warning("Failed to download photo %s: %s", file_id, exc)
+        return None
+
+
 def build_chat_prompt(key: str, waking_up: bool = False) -> str:
     meta = CHAT_META.get(key, {})
     name = meta.get("name") or "собеседник"
     username = meta.get("username")
     who = f"{name} (@{username})" if username else name
-    msg_count = meta.get("user_messages", 0)
     score = float(meta.get("interest", 0.0))
-    stage = "новый диалог" if msg_count <= 2 else "продолжение диалога"
     wake_note = (
         " ты только что проснулся после ночи, можешь лениво упомянуть это, если уместно."
         if waking_up
@@ -217,9 +299,9 @@ def build_chat_prompt(key: str, waking_up: bool = False) -> str:
     )
     return (
         f"{BASE_PERSONA}\n\n"
-        f"изолированный чат: собеседник — {who}. стадия: {stage}. "
-        f"твоё текущее отношение к этому человеку ({score}): {vibe_label(score)}. "
-        f"не смешивай память с другими чатами. пиши коротко (1–3 строки), живо и по делу.{wake_note}"
+        f"изолированный чат: собеседник — {who}. "
+        f"степень знакомства и тон: {familiarity_label(meta)} (interest={score}). "
+        f"не смешивай память с другими чатами.{wake_note}"
     )
 
 
@@ -227,14 +309,26 @@ async def ask_gemini(
     session: aiohttp.ClientSession,
     key: str,
     user_text: str | None = None,
+    photos: list[dict] | None = None,
     proactive_hint: str | None = None,
     waking_up: bool = False,
 ) -> str:
     history = HISTORY[key]
     contents = list(history)
 
-    if user_text is not None:
-        contents.append({"role": "user", "parts": [{"text": user_text}]})
+    if user_text is not None or photos:
+        parts: list[dict] = []
+        for ph in (photos or [])[:2]:
+            fetched = await fetch_photo_base64(session, ph["file_id"])
+            if fetched:
+                mime, b64 = fetched
+                parts.append({"inline_data": {"mime_type": mime, "data": b64}})
+        caption_or_text = (user_text or "").strip()
+        if photos and not caption_or_text:
+            caption_or_text = "[прислал фото без подписи]"
+        if caption_or_text:
+            parts.append({"text": caption_or_text})
+        contents.append({"role": "user", "parts": parts})
     elif proactive_hint:
         contents.append({"role": "user", "parts": [{"text": proactive_hint}]})
 
@@ -248,13 +342,14 @@ async def ask_gemini(
     }
 
     try:
-        async with session.post(GEMINI_URL, json=payload, timeout=30) as resp:
+        async with session.post(GEMINI_URL, json=payload, timeout=35) as resp:
             data = await resp.json()
-        reply = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+        raw_reply = data["candidates"][0]["content"]["parts"][0]["text"].strip()
     except Exception as exc:
         logger.error("Gemini error: %s", exc)
         return "чёт завис, повтори"
 
+    reply = sanitize_reply(raw_reply)
     parts = [p.strip() for p in reply.splitlines() if p.strip()][:3]
     recent = LAST_BOT_LINES[key]
     filtered = []
@@ -267,8 +362,11 @@ async def ask_gemini(
 
     final_reply = "\n".join(filtered) if filtered else (parts[0] if parts else "хм")
 
-    if user_text is not None:
-        history.append({"role": "user", "parts": [{"text": user_text}]})
+    hist_summary = user_text or ""
+    if photos:
+        hist_summary = f"[фото] {hist_summary}".strip()
+    if hist_summary:
+        history.append({"role": "user", "parts": [{"text": hist_summary}]})
     history.append({"role": "model", "parts": [{"text": final_reply}]})
     save_state()
     return final_reply
@@ -316,11 +414,16 @@ async def handle_webhook(request: web.Request):
     conn_id = msg.get("business_connection_id")
     chat = msg.get("chat", {})
     chat_id = chat.get("id")
-    text = (msg.get("text") or "").strip()
+    message_id = msg.get("message_id")
+    text = (msg.get("text") or msg.get("caption") or "").strip()
+    photo_list = msg.get("photo") or []
+    photo_file_id = photo_list[-1].get("file_id") if photo_list else None
     sender = msg.get("from") or {}
     sender_id = sender.get("id")
 
-    if not conn_id or not chat_id or not text or sender_id == BOT_ID:
+    if not conn_id or not chat_id or sender_id == BOT_ID:
+        return web.Response(text="ok")
+    if not text and not photo_file_id:
         return web.Response(text="ok")
 
     key = make_key(conn_id, chat_id)
@@ -339,35 +442,45 @@ async def handle_webhook(request: web.Request):
             "interest": 0.0,
             "last_user_ts": 0.0,
             "last_bot_ts": 0.0,
+            "last_reaction_ts": 0.0,
             "last_user_text": "",
             "ping_day": today_str,
             "ping_count_today": 0,
         },
     )
 
-    if meta.get("last_user_text") == text and (now_ts - meta.get("last_user_ts", 0.0)) < 3.0:
+    dedup_sig = f"{text}|{photo_file_id or ''}"
+    if meta.get("last_user_text") == dedup_sig and (now_ts - meta.get("last_user_ts", 0.0)) < 3.0:
         return web.Response(text="ok")
 
     meta["user_messages"] = int(meta.get("user_messages", 0)) + 1
     meta["last_user_ts"] = now_ts
-    meta["last_user_text"] = text
+    meta["last_user_text"] = dedup_sig
     if sender.get("first_name"):
         meta["name"] = sender["first_name"]
     if sender.get("username"):
         meta["username"] = sender["username"]
-    update_interest_score(meta, text)
+    update_interest_score(meta, text, bool(photo_file_id))
 
-    delay_sec, is_night_sleep = compute_reply_delay(now_dt)
+    delay_sec, is_night_sleep = compute_reply_delay(now_dt, meta, bool(photo_file_id))
     pending = PENDING_REPLIES.get(key)
+    photo_entry = {"file_id": photo_file_id, "message_id": message_id} if photo_file_id else None
+
     if pending:
-        pending["texts"].append(text)
+        if text:
+            pending["texts"].append(text)
+        if photo_entry:
+            pending.setdefault("photos", []).append(photo_entry)
+        pending["last_message_id"] = message_id
         if not is_night_sleep:
             pending["due_ts"] = min(float(pending["due_ts"]), now_ts + DEBOUNCE_SEC)
     else:
         PENDING_REPLIES[key] = {
             "conn_id": conn_id,
             "chat_id": chat_id,
-            "texts": [text],
+            "texts": [text] if text else [],
+            "photos": [photo_entry] if photo_entry else [],
+            "last_message_id": message_id,
             "due_ts": now_ts + delay_sec,
             "is_night_sleep": is_night_sleep,
         }
@@ -395,14 +508,31 @@ async def worker_loop(app: web.Application) -> None:
                 conn_id = current["conn_id"]
                 chat_id = current["chat_id"]
                 combined_text = "\n".join(current.get("texts") or [])
+                photos = current.get("photos") or []
+                last_msg_id = current.get("last_message_id")
                 waking_up = bool(current.get("is_night_sleep"))
 
-                if combined_text:
-                    reply = await ask_gemini(session, key, user_text=combined_text, waking_up=waking_up)
+                if combined_text or photos:
+                    meta = CHAT_META.setdefault(key, {"conn_id": conn_id, "chat_id": chat_id, "interest": 0.0})
+                    await maybe_send_arrow_heart(
+                        session,
+                        conn_id,
+                        chat_id,
+                        last_msg_id,
+                        meta,
+                        combined_text,
+                        bool(photos),
+                        time.time(),
+                    )
+                    reply = await ask_gemini(
+                        session,
+                        key,
+                        user_text=combined_text or None,
+                        photos=photos or None,
+                        waking_up=waking_up,
+                    )
                     await send_bubbles(session, conn_id, chat_id, reply, max_parts=3)
-                    meta = CHAT_META.get(key)
-                    if meta is not None:
-                        meta["last_bot_ts"] = time.time()
+                    meta["last_bot_ts"] = time.time()
                 save_state()
 
         if not RANDOM_PING_ENABLED or (now_ts - last_ping_check) < PING_CHECK_INTERVAL_SEC:
@@ -418,7 +548,7 @@ async def worker_loop(app: web.Application) -> None:
         for key, meta in list(CHAT_META.items()):
             if key in PENDING_REPLIES:
                 continue
-            if meta.get("ping_day") != today_str:
+                        if meta.get("ping_day") != today_str:
                 meta["ping_day"] = today_str
                 meta["ping_count_today"] = 0
             if int(meta.get("ping_count_today", 0)) >= PING_MAX_PER_DAY:
