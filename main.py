@@ -64,8 +64,80 @@ PING_MIN_SILENCE_HOURS = float(os.environ.get("PING_MIN_SILENCE_HOURS", "5"))
 PING_MAX_PER_DAY = int(os.environ.get("PING_MAX_PER_DAY", "1"))
 PING_PROBABILITY = float(os.environ.get("PING_PROBABILITY", "0.18"))
 
-# Шанс прицепить реплай к сообщению в обычном ответе
-REPLY_CHANCE = float(os.environ.get("REPLY_CHANCE", "0.25"))
+import os
+import re
+
+# Шанс прицепить реплай к сообщению в обычном ответе (0.0 = только в крайних случаях / по явному маркеру)
+REPLY_CHANCE = float(os.environ.get("REPLY_CHANCE", "0.0"))
+
+TG_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
+TG_FILE_API = f"https://api.telegram.org/file/bot{BOT_TOKEN}"
+GEMINI_URL = (
+    f"https://generativelanguage.googleapis.com/v1beta/models/"
+    f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
+)
+
+REPLY_TAG_RE = re.compile(r"\[\[\s*REPLY\s*:\s*(\d+)\s*\]\]", re.IGNORECASE)
+
+REPLY_POLICY_INSTRUCTION = (
+    "Реплай ([[REPLY:id]]) используй ТОЛЬКО в крайних случаях: когда нужно прямо уточнить "
+    "конкретную фразу, есть путаница в нескольких темах или спорный момент. "
+    "В обычном диалоге отвечай без цитирования и никогда не оставляй тег в тексте."
+)
+
+
+def parse_reply_and_chunks(raw_text: str, split_fn) -> tuple[int | None, list[str]]:
+    """
+    Достаёт reply_id из первого тега [[REPLY:id]], вырезает ВСЕ такие теги
+    из текста и возвращает очищенный список непустых сообщений.
+    """
+    if not raw_text:
+        return None, []
+
+    match = REPLY_TAG_RE.search(raw_text)
+    reply_id = int(match.group(1)) if match else None
+
+    cleaned = REPLY_TAG_RE.sub("", raw_text)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    if not cleaned:
+        return reply_id, []
+
+    chunks = split_fn(cleaned)
+    safe_chunks: list[str] = []
+    for chunk in chunks:
+        piece = REPLY_TAG_RE.sub("", chunk).strip()
+        if piece:
+            safe_chunks.append(piece)
+
+    return reply_id, safe_chunks
+
+
+async def send_bot_reply_bundle(
+    send_chunk_fn,
+    raw_text: str,
+    split_fn,
+    fallback_message_id: int | None = None,
+    use_random_fallback: bool = False,
+    rng=None,
+) -> None:
+    """
+    Единая точка отправки ответа Жени:
+    - реплаит только если модель явно дала [[REPLY:id]] (или если разрешён редкий fallback);
+    - сырые теги [[REPLY:...]] гарантированно не улетают в чат.
+    """
+    explicit_reply_id, chunks = parse_reply_and_chunks(raw_text, split_fn)
+    if not chunks:
+        return
+
+    reply_to_id = explicit_reply_id
+    if reply_to_id is None and use_random_fallback and fallback_message_id is not None:
+        roll = rng.random() if rng is not None else 1.0
+        if roll < REPLY_CHANCE:
+            reply_to_id = fallback_message_id
+
+    for idx, chunk in enumerate(chunks):
+        reply_params = {"message_id": reply_to_id} if (idx == 0 and reply_to_id) else None
+        await send_chunk_fn(chunk, reply_parameters=reply_params)
 
 TG_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 TG_FILE_API = f"https://api.telegram.org/file/bot{BOT_TOKEN}"
