@@ -376,8 +376,18 @@ async def send_bubbles(
     chat_id: int,
     text: str,
     max_parts: int = 3,
+    reply_to_message_id: int | None = None,
 ) -> None:
-    parts = [p.strip() for p in text.splitlines() if p.strip()][:max_parts]
+    raw_lines = [p.strip() for p in text.splitlines() if p.strip()][:max_parts]
+    target_reply_id = reply_to_message_id
+
+    if raw_lines:
+        m = re.match(r"^\[\[REPLY:(\d+)\]\]\s*(.*)$", raw_lines[0])
+        if m:
+            target_reply_id = int(m.group(1))
+            raw_lines[0] = m.group(2).strip()
+
+    parts = [p for p in raw_lines if p]
     for i, part in enumerate(parts):
         if i > 0:
             await asyncio.sleep(1.0)
@@ -387,11 +397,10 @@ async def send_bubbles(
             {"business_connection_id": conn_id, "chat_id": chat_id, "action": "typing"},
         )
         await asyncio.sleep(0.45)
-        await tg_call(
-            session,
-            "sendMessage",
-            {"business_connection_id": conn_id, "chat_id": chat_id, "text": part},
-        )
+        payload = {"business_connection_id": conn_id, "chat_id": chat_id, "text": part}
+        if i == 0 and target_reply_id:
+            payload["reply_parameters"] = {"message_id": target_reply_id}
+        await tg_call(session, "sendMessage", payload)
 
 
 async def handle_webhook(request: web.Request):
