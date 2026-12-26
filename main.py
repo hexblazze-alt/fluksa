@@ -64,6 +64,9 @@ PING_MIN_SILENCE_HOURS = float(os.environ.get("PING_MIN_SILENCE_HOURS", "5"))
 PING_MAX_PER_DAY = int(os.environ.get("PING_MAX_PER_DAY", "1"))
 PING_PROBABILITY = float(os.environ.get("PING_PROBABILITY", "0.18"))
 
+# Шанс прицепить реплай к сообщению в обычном ответе
+REPLY_CHANCE = float(os.environ.get("REPLY_CHANCE", "0.25"))
+
 TG_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 TG_FILE_API = f"https://api.telegram.org/file/bot{BOT_TOKEN}"
 GEMINI_URL = (
@@ -299,7 +302,9 @@ def build_chat_prompt(key: str, waking_up: bool = False) -> str:
         f"{BASE_PERSONA}\n\n"
         f"изолированный чат: собеседник — {who}. "
         f"степень знакомства и тон: {familiarity_label(meta)} (interest={score}). "
-        f"не смешивай память с другими чатами.{wake_note}"
+        f"не смешивай память с другими чатами. "
+        f"иногда, если хочешь ответить прямо на конкретное сообщение из списка id, "
+        f"можешь поставить [[REPLY:id]] в начале первой строки (только по реальному id из контекста).{wake_note}"
     )
 
 
@@ -308,6 +313,7 @@ async def ask_gemini(
     key: str,
     user_text: str | None = None,
     photos: list[dict] | None = None,
+    recent_msg_ids: list[int] | None = None,
     proactive_hint: str | None = None,
     waking_up: bool = False,
 ) -> str:
@@ -324,6 +330,9 @@ async def ask_gemini(
         caption_or_text = (user_text or "").strip()
         if photos and not caption_or_text:
             caption_or_text = "[прислал фото без подписи]"
+        if recent_msg_ids:
+            ids_str = ", ".join(str(x) for x in recent_msg_ids[-4:])
+            caption_or_text = f"{caption_or_text}\n[id последних сообщений: {ids_str}]".strip()
         if caption_or_text:
             parts.append({"text": caption_or_text})
         contents.append({"role": "user", "parts": parts})
@@ -348,7 +357,16 @@ async def ask_gemini(
         return "чёт завис, повтори"
 
     reply = sanitize_reply(raw_reply)
-    parts = [p.strip() for p in reply.splitlines() if p.strip()][:3]
+    raw_lines = [p.strip() for p in reply.splitlines() if p.strip()][:3]
+
+    reply_prefix = ""
+    if raw_lines:
+        m = re.match(r"^(\[\[REPLY:\d+\]\])\s*(.*)$", raw_lines[0])
+        if m:
+            reply_prefix = m.group(1)
+            raw_lines[0] = m.group(2).strip()
+
+    parts = [p for p in raw_lines if p]
     recent = LAST_BOT_LINES[key]
     filtered = []
     for p in parts:
@@ -358,14 +376,15 @@ async def ask_gemini(
         filtered.append(p)
         recent.append(norm)
 
-    final_reply = "\n".join(filtered) if filtered else (parts[0] if parts else "хм")
+    body = "\n".join(filtered) if filtered else (parts[0] if parts else "хм")
+    final_reply = f"{reply_prefix} {body}".strip() if reply_prefix else body
 
     hist_summary = user_text or ""
     if photos:
         hist_summary = f"[фото] {hist_summary}".strip()
     if hist_summary:
         history.append({"role": "user", "parts": [{"text": hist_summary}]})
-    history.append({"role": "model", "parts": [{"text": final_reply}]})
+    history.append({"role": "model", "parts": [{"text": body}]})
     save_state()
     return final_reply
 
@@ -478,6 +497,9 @@ async def handle_webhook(request: web.Request):
             pending["texts"].append(text)
         if photo_entry:
             pending.setdefault("photos", []).append(photo_entry)
+        if message_id:
+            pending.setdefault("msg_ids", []).append(message_id)
+            pending["msg_ids"] = pending["msg_ids"][-4:]
         pending["last_message_id"] = message_id
         if not is_night_sleep:
             pending["due_ts"] = min(float(pending["due_ts"]), now_ts + DEBOUNCE_SEC)
@@ -487,6 +509,7 @@ async def handle_webhook(request: web.Request):
             "chat_id": chat_id,
             "texts": [text] if text else [],
             "photos": [photo_entry] if photo_entry else [],
+            "msg_ids": [message_id] if message_id else [],
             "last_message_id": message_id,
             "due_ts": now_ts + delay_sec,
             "is_night_sleep": is_night_sleep,
@@ -514,7 +537,8 @@ async def worker_loop(app: web.Application) -> None:
                 chat_id = current["chat_id"]
                 combined_text = "\n".join(current.get("texts") or [])
                 photos = current.get("photos") or []
-                last_msg_id = current.get("last_message_id")
+                msg_ids = [int(x) for x in (current.get("msg_ids") or []) if x]
+                last_msg_id = current.get("last_message_id") or (msg_ids[-1] if msg_ids else None)
                 waking_up = bool(current.get("is_night_sleep"))
 
                 if combined_text or photos:
@@ -534,9 +558,19 @@ async def worker_loop(app: web.Application) -> None:
                         key,
                         user_text=combined_text or None,
                         photos=photos or None,
+                        recent_msg_ids=msg_ids,
                         waking_up=waking_up,
                     )
-                    await send_bubbles(session, conn_id, chat_id, reply, max_parts=3)
+                    has_explicit_reply = bool(re.match(r"^\[\[REPLY:\d+\]\]", reply.strip()))
+                    reply_target = last_msg_id if (has_explicit_reply or random.random() < REPLY_CHANCE) else None
+                    await send_bubbles(
+                        session,
+                        conn_id,
+                        chat_id,
+                        reply,
+                        max_parts=3,
+                        reply_to_message_id=reply_target,
+                    )
                     meta["last_bot_ts"] = time.time()
                 save_state()
 
